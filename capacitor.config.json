@@ -1,0 +1,20 @@
+{
+"appId": "com.st.secrettransactions",
+  "appName": "ST",
+"webDir": "www",
+"android": {
+"allowMixedContent": false,
+"captureInput": true,
+"webContentsDebuggingEnabled": false
+},
+"plugins": {
+"LocalNotifications": {
+"smallIcon": "ic_stat_icon_config_sample",
+"iconColor": "#7c6dfa",
+"sound": "default"
+}
+},
+  "server": {
+    "androidScheme": "http"
+  }
+}

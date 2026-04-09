@@ -1,0 +1,17 @@
+node_modules/
+npm-debug.log*
+
+# Capacitor / Android
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/app/src/main/assets/public/
+android/local.properties
+
+# OS / editor
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
