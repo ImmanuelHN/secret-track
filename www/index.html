@@ -4334,31 +4334,76 @@
         if (typeof Capacitor !== 'undefined' && Capacitor.Plugins && Capacitor.Plugins.Preferences) {
           return Capacitor.Plugins.Preferences;
         }
-      } catch(e){}
+      } catch (e) { }
       return null;
+    }
+    function isMissing(v) { return v === null || v === undefined || v === ''; }
+    function withTimeout(promise, ms) {
+      var timer;
+      var timeout = new Promise(function (resolve) {
+        timer = setTimeout(function () { resolve({ __timeout: true }); }, ms || 1200);
+      });
+      return Promise.race([promise, timeout]).then(function (res) { clearTimeout(timer); return res; });
+    }
+    function getLocalPref(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
+    function setLocalPref(key, val) { try { localStorage.setItem(key, val); } catch (e) { } }
+    function removeLocalPref(key) { try { localStorage.removeItem(key); } catch (e) { } }
+    async function getNativePref(key) {
+      var p = getPrefsPlugin();
+      if (!p) return null;
+      try {
+        var res = await withTimeout(p.get({ key: key }), 1500);
+        if (res && res.__timeout) return null;
+        return (res && res.value !== null && res.value !== undefined) ? res.value : null;
+      } catch (e) { return null; }
+    }
+    async function setNativePref(key, val) {
+      var p = getPrefsPlugin();
+      if (p) { try { await withTimeout(p.set({ key: key, value: val }), 1500); } catch (e) { console.warn('setPref native failed:', e); } }
+    }
+    async function removeNativePref(key) {
+      var p = getPrefsPlugin();
+      if (p) { try { await withTimeout(p.remove({ key: key }), 1500); } catch (e) { } }
     }
 
     async function setPref(key, val) {
-      var p = getPrefsPlugin();
-      if (p) { try { await p.set({ key: key, value: val }); } catch(e){ console.warn('setPref native failed:', e); } }
-      try { localStorage.setItem(key, val); } catch(e){}
+      await setNativePref(key, val);
+      setLocalPref(key, val);
     }
 
     async function getPref(key) {
-      var p = getPrefsPlugin();
-      if (p) {
-         try {
-           var res = await p.get({ key: key });
-           if (res && res.value !== null && res.value !== undefined) return res.value;
-         } catch(e){ console.warn('getPref native failed:', e); }
-      }
-      try { return localStorage.getItem(key); } catch(e){ return null; }
+      var nativeVal = await getNativePref(key);
+      if (!isMissing(nativeVal)) return nativeVal;
+      var localVal = getLocalPref(key);
+      if (!isMissing(localVal)) { await setNativePref(key, localVal); }
+      return localVal;
     }
 
     async function removePref(key) {
-      var p = getPrefsPlugin();
-      if (p) { try { await p.remove({ key: key }); } catch(e){} }
-      try { localStorage.removeItem(key); } catch(e){}
+      await removeNativePref(key);
+      removeLocalPref(key);
+    }
+
+    function parseTs(v) {
+      var n = parseInt(v || '0', 10);
+      return isFinite(n) ? n : 0;
+    }
+
+    async function getPrefNewest(key, tsKey) {
+      var nativeVal = await getNativePref(key);
+      var nativeTs = await getNativePref(tsKey);
+      var localVal = getLocalPref(key);
+      var localTs = getLocalPref(tsKey);
+      var useLocal = false;
+      if (isMissing(nativeVal) && !isMissing(localVal)) useLocal = true;
+      else if (!isMissing(nativeVal) && !isMissing(localVal) && parseTs(localTs) > parseTs(nativeTs)) useLocal = true;
+      else if (!isMissing(nativeVal) && !isMissing(localVal) && isMissing(nativeTs) && isMissing(localTs) && nativeVal !== localVal) useLocal = true;
+      var val = useLocal ? localVal : nativeVal;
+      if (useLocal && !isMissing(val)) {
+        await setNativePref(key, val);
+        if (!isMissing(localTs)) await setNativePref(tsKey, localTs);
+      }
+      return val;
     }
 
     async function saveData() {
@@ -4376,6 +4421,7 @@
         await setPref('sxt_warranties', JSON.stringify(warranties));
         await setPref('sxt_splitbills', JSON.stringify(splitBills));
         await setPref('sxt_templates', JSON.stringify(txTemplates));
+        await setPref('sxt_last_save', String(Date.now()));
         
         console.log('Data saved securely via Native Preferences');
         if (typeof scheduleFutureNotifications === 'function') scheduleFutureNotifications();
@@ -4387,18 +4433,43 @@
 
     async function loadData() {
       try {
-        var w = await getPref('sxt_wallets'), t = await getPref('sxt_txns'),
-          b = await getPref('sxt_budgets'), g = await getPref('sxt_goals'),
-          s = await getPref('sxt_subs'), d = await getPref('sxt_debts');
+        var nTs = await getNativePref('sxt_last_save');
+        var lTs = getLocalPref('sxt_last_save');
+        var useLocal = false;
+        var n = parseTs(nTs), l = parseTs(lTs);
+        if (!n && l) useLocal = true;
+        else if (n && !l) useLocal = false;
+        else if (l > n) useLocal = true;
+        if (!useLocal) {
+          var nW = await getNativePref('sxt_wallets');
+          var lW = getLocalPref('sxt_wallets');
+          if (isMissing(nW) && !isMissing(lW)) useLocal = true;
+        }
+
+        async function readKey(key) { return useLocal ? getLocalPref(key) : await getNativePref(key); }
+        var w = await readKey('sxt_wallets'), t = await readKey('sxt_txns'),
+          b = await readKey('sxt_budgets'), g = await readKey('sxt_goals'),
+          s = await readKey('sxt_subs'), d = await readKey('sxt_debts');
         if (w) wallets = JSON.parse(w) || []; if (t) txns = JSON.parse(t) || [];
         if (b) budgets = JSON.parse(b) || []; if (g) goals = JSON.parse(g) || [];
         if (s) subs = JSON.parse(s) || []; if (d) debts = JSON.parse(d) || [];
-        
-        var wl = await getPref('sxt_wishlist'); if (wl) wishlist = JSON.parse(wl) || [];
-        var wa = await getPref('sxt_warranties'); if (wa) warranties = JSON.parse(wa) || [];
-        var sb = await getPref('sxt_splitbills'); if (sb) splitBills = JSON.parse(sb) || [];
-        var tp = await getPref('sxt_templates'); if (tp) txTemplates = JSON.parse(tp) || [];
-        
+
+        var wl = await readKey('sxt_wishlist'); if (wl) wishlist = JSON.parse(wl) || [];
+        var wa = await readKey('sxt_warranties'); if (wa) warranties = JSON.parse(wa) || [];
+        var sb = await readKey('sxt_splitbills'); if (sb) splitBills = JSON.parse(sb) || [];
+        var tp = await readKey('sxt_templates'); if (tp) txTemplates = JSON.parse(tp) || [];
+
+        // If local was newer, migrate to native for stability on cold starts
+        if (useLocal) {
+          var pairs = {
+            sxt_wallets: w, sxt_txns: t, sxt_budgets: b, sxt_goals: g, sxt_subs: s, sxt_debts: d,
+            sxt_wishlist: wl, sxt_warranties: wa, sxt_splitbills: sb, sxt_templates: tp, sxt_last_save: lTs
+          };
+          for (var k in pairs) {
+            if (!isMissing(pairs[k])) { await setNativePref(k, pairs[k]); }
+          }
+        }
+
         loadSmsInbox(); // ensure SMS data is also loaded
         console.log('Data loaded: ', txns.length, 'txns');
       } catch (e) {
@@ -4444,7 +4515,15 @@
       for (var i = 0; i < s.length; i++) { h = ((h << 5) + h) + s.charCodeAt(i); h = h & h; }
       return 'p' + Math.abs(h).toString(16);
     }
+    var _initStarted = false;
+    function finalizeReady() {
+      setMsg(stored ? 'Enter your PIN' : 'Create a 4-digit PIN', '');
+      mode = stored ? 'enter' : 'set';
+      appReady = true;
+    }
     async function init() {
+      if (_initStarted) return;
+      _initStarted = true;
       console.log('App initialization started');
       setMsg('Loading…', '');
 
@@ -4453,9 +4532,7 @@
       var _safetyTimer = setTimeout(function () {
         if (!appReady) {
           console.warn('init() safety timeout — unblocking PIN screen');
-          appReady = true;
-          setMsg(stored ? 'Enter your PIN' : 'Create a 4-digit PIN', '');
-          mode = stored ? 'enter' : 'set';
+          finalizeReady();
         }
       }, 5000);
 
@@ -4465,22 +4542,8 @@
         loadDisplayCurrency();
         await loadBioCredId();
 
-        // Read PIN from Native Preferences only (not localStorage fallback)
-        // localStorage can carry a stale hash from a previous install.
-        stored = null;
-        try {
-          var _npp = getPrefsPlugin();
-          if (_npp) {
-            var _pr = await _npp.get({ key: 'sxt_pin' });
-            stored = (_pr && _pr.value != null) ? _pr.value : null;
-          } else {
-            // Browser / dev mode — localStorage is the only store
-            stored = localStorage.getItem('sxt_pin');
-          }
-        } catch (_pinErr) {
-          console.warn('PIN native read failed, using localStorage:', _pinErr);
-          try { stored = localStorage.getItem('sxt_pin'); } catch (_e) {}
-        }
+        // Resolve PIN from the newest store (native vs local) to avoid stale values
+        stored = await getPrefNewest('sxt_pin', 'sxt_pin_ts');
 
         // Fresh install: no PIN in native AND loadData() returned empty arrays.
         // loadData() already set wallets[] from native; no extra native call needed.
@@ -4491,9 +4554,13 @@
 
         var t; try { t = await getPref('sxt_theme'); } catch (_e) {}
         if (t) setTheme(t);
-        loadNotifPref();
+        await loadNotifPref();
         setTimeout(updateNotifUI, 100);
         if (typeof Capacitor !== 'undefined') { initSmsRetriever(); }
+        // Schedule background notifications even before unlock
+        if (typeof scheduleFutureNotifications === 'function') {
+          setTimeout(scheduleFutureNotifications, 1200);
+        }
 
       } catch (initErr) {
         console.error('init() error:', initErr);
@@ -4503,9 +4570,7 @@
       clearTimeout(_safetyTimer);
       try { document.getElementById('txDate').valueAsDate = new Date(); } catch (_e) {}
       try { document.getElementById('subDue').valueAsDate = new Date(); } catch (_e) {}
-      setMsg(stored ? 'Enter your PIN' : 'Create a 4-digit PIN', '');
-      mode = stored ? 'enter' : 'set';
-      appReady = true;
+      finalizeReady();
     }
     function tap(d) {
       // Block all input until init() has finished loading data from storage
@@ -4583,9 +4648,12 @@
         newBuf = attempt; attempt = ''; mode = 'confirm'; paint(); setMsg('Confirm PIN', ''); waiting = false;
       } else if (mode === 'confirm') {
         if (attempt === newBuf) {
-          var h = makeHash(attempt);
-          try { await setPref('sxt_pin', h); } catch (e) { }
-          stored = h; dotState('ok'); setMsg('PIN saved!', 'ok'); setTimeout(unlock, 600);
+            var h = makeHash(attempt);
+            try {
+              await setPref('sxt_pin', h);
+              await setPref('sxt_pin_ts', String(Date.now()));
+            } catch (e) { }
+            stored = h; dotState('ok'); setMsg('PIN saved!', 'ok'); setTimeout(unlock, 600);
         } else {
           dotState('err'); setMsg('No match. Try again.', 'err');
           setTimeout(function () { newBuf = ''; mode = 'set'; reset(); setMsg('Create a 4-digit PIN', ''); }, 700);
@@ -5544,7 +5612,12 @@
       var o = document.getElementById('cpOld').value.trim(), n = document.getElementById('cpNew').value.trim(), c = document.getElementById('cpConfirm').value.trim();
       if (o.length !== 4) { showToast('Enter your 4-digit current PIN'); return; } if (n.length !== 4) { showToast('New PIN must be 4 digits'); return; } if (n !== c) { showToast('New PINs do not match'); return; }
       if (stored && makeHash(o) !== stored) { showToast('Current PIN is incorrect'); return; }
-      var h = makeHash(n); try { await setPref('sxt_pin', h); } catch (e) { } stored = h; closeModal('modalChangePin'); showToast('PIN changed successfully');
+      var h = makeHash(n);
+      try {
+        await setPref('sxt_pin', h);
+        await setPref('sxt_pin_ts', String(Date.now()));
+      } catch (e) { }
+      stored = h; closeModal('modalChangePin'); showToast('PIN changed successfully');
       document.getElementById('cpOld').value = ''; document.getElementById('cpNew').value = ''; document.getElementById('cpConfirm').value = '';
     }
 
@@ -5559,7 +5632,11 @@
     function clearAllData() {
       if (!confirm('Delete ALL data? Cannot be undone.')) return;
       wallets = []; txns = []; budgets = []; goals = []; subs = [];
-      try { localStorage.removeItem('sxt_wallets'); localStorage.removeItem('sxt_txns'); localStorage.removeItem('sxt_budgets'); localStorage.removeItem('sxt_goals'); localStorage.removeItem('sxt_subs'); } catch (e) { }
+      try {
+        removePref('sxt_wallets'); removePref('sxt_txns'); removePref('sxt_budgets'); removePref('sxt_goals'); removePref('sxt_subs');
+        removePref('sxt_debts'); removePref('sxt_wishlist'); removePref('sxt_warranties'); removePref('sxt_splitbills'); removePref('sxt_templates');
+        removePref('sxt_last_save');
+      } catch (e) { }
       showToast('All data cleared'); refreshAll(); refreshWalletList();
     }
 
@@ -6744,12 +6821,15 @@
     /* User preference flag */
     var _notifUserEnabled = true;
 
-    function loadNotifPref() {
-      try { var v = localStorage.getItem('sxt_notif_enabled'); _notifUserEnabled = (v === null) ? true : v === '1'; } catch (e) { }
+    async function loadNotifPref() {
+      try {
+        var v = await getPref('sxt_notif_enabled');
+        _notifUserEnabled = (v === null || v === undefined) ? true : v === '1';
+      } catch (e) { }
     }
-    function saveNotifPref(v) {
+    async function saveNotifPref(v) {
       _notifUserEnabled = v;
-      try { localStorage.setItem('sxt_notif_enabled', v ? '1' : '0'); } catch (e) { }
+      try { await setPref('sxt_notif_enabled', v ? '1' : '0'); } catch (e) { }
     }
 
     /* ── SERVICE WORKER REGISTRATION ──
@@ -6877,7 +6957,7 @@
         const perm = await Capacitor.Plugins.LocalNotifications.requestPermissions();
         if (perm.display === 'granted') {
           _notifUserEnabled = !_notifUserEnabled;
-          saveNotifPref(_notifUserEnabled);
+          await saveNotifPref(_notifUserEnabled);
           updateNotifUI();
           showToast(_notifUserEnabled ? 'Notifications ON ✅' : 'Notifications paused 🔕');
           if (_notifUserEnabled) {
@@ -6894,7 +6974,7 @@
       Notification.requestPermission().then(function (result) {
         if (result === 'granted') {
           _notifUserEnabled = !_notifUserEnabled;
-          saveNotifPref(_notifUserEnabled);
+          await saveNotifPref(_notifUserEnabled);
           updateNotifUI();
           if (_notifUserEnabled) sendNotif('ST Enabled 🔔', 'Alerts active!');
         } else {
@@ -7140,7 +7220,22 @@
           addIfFuture(new Date(exp.getTime() - 86400000), 'Warranty Expires Tomorrow! ⚠️', (w.emoji || '📦') + ' ' + w.name, 'Warranty');
         });
 
-        /* 3. Daily Logging Streak */
+        /* 3. Daily Safe-to-Spend (9:00 AM) */
+        var totalLimit = budgets.reduce(function (s, b) { return s + (parseFloat(b.limit) || 0); }, 0);
+        if (totalLimit > 0) {
+          var spent = txns.filter(function (t) { return t.type === 'debit' && !t.isTransfer; })
+            .reduce(function (s, t) { return s + (parseFloat(t.amt) || 0); }, 0);
+          for (var i = 0; i < 2; i++) {
+            var morning = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i, 9, 0, 0, 0);
+            var daysInM = new Date(morning.getFullYear(), morning.getMonth() + 1, 0).getDate();
+            var daysLeft = Math.max(1, daysInM - morning.getDate() + 1);
+            var remain = Math.max(0, totalLimit - spent);
+            var daily = Math.round(remain / daysLeft);
+            addIfFuture(morning, 'Your Safe to Spend Today 💰', 'You can safely spend ' + fmtC(daily) + ' today without breaking your budget.', 'Budget');
+          }
+        }
+
+        /* 4. Daily Logging Streak */
         var hasLoggedToday = txns.some(function(t) {
             if (t.isTransfer) return false;
             var txDate = new Date(t.date);
