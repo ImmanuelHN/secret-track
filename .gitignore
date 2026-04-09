@@ -9,6 +9,8 @@ android/app/build/
 android/app/.cxx/
 android/app/src/main/assets/public/
 android/local.properties
+android/build_output*.txt
+android/rebuild_log*.txt
 
 # OS / editor
 .vscode/*
