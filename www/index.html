@@ -4396,8 +4396,17 @@ function restoreNavDots() {
   } catch(e) {}
 }
 
-function runNotificationChecks() {
-  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+async function runNotificationChecks() {
+  if (!_notifUserEnabled) return;
+  // If running in native, rely on LocalNotifications permission instead of Web Notification
+  if (typeof Capacitor !== 'undefined' && Capacitor.Plugins.LocalNotifications) {
+    try {
+      var perm = await Capacitor.Plugins.LocalNotifications.checkPermissions();
+      if (perm.display !== 'granted') return;
+    } catch (e) { return; }
+  } else {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  }
   var today = new Date(); today.setHours(0,0,0,0);
 
   /* 1. Subscription due alerts */
@@ -4492,7 +4501,7 @@ async function scheduleFutureNotifications() {
           body: body,
           id: idCounter++,
           sound: 'default',
-          schedule: { at: targetDate }
+          schedule: { at: targetDate, allowWhileIdle: true }
         });
       }
     }
@@ -5295,7 +5304,7 @@ function saveTemplate() {
     txTemplates.unshift({id:Date.now(), label:label, type:tplType, cat:resolvedCat, amt:amt, wallet:wallet, desc:desc, usageCount:0});
     showToast('Template saved! ⚡ Tap "Use" to add it instantly.');
   }
-  saveData(); closeModal('modalTemplate'); refreshTemplatesPage();
+  saveData(); closeModal('modalTemplate'); refreshTemplatesPage(); refreshQuickPage(); refreshHomeQuickTemplates();
 }
 
 function useTemplate(id) {
@@ -5320,7 +5329,7 @@ function useTemplate(id) {
 function deleteTemplate(id) {
   if (!confirm('Delete this template?')) return;
   txTemplates = txTemplates.filter(function(t){ return t.id !== id; });
-  saveData(); refreshTemplatesPage(); showToast('Template removed');
+  saveData(); refreshTemplatesPage(); refreshQuickPage(); refreshHomeQuickTemplates(); showToast('Template removed');
 }
 
 function refreshTemplatesPage() {
@@ -5911,18 +5920,54 @@ function refreshSmsPage() {
   smsTrackerOn = loadSmsTrackerPref();
   updateSmsTrackerUI();
   renderSmsInboxBadge();
-  if (smsTrackerOn) startSmsTracker();
+  if (smsTrackerOn) {
+    if (typeof Capacitor !== 'undefined' && Capacitor.Plugins && Capacitor.Plugins.SmsRetriever) initSmsRetriever();
+    else startSmsTracker();
+  }
   var pending = smsInboxItems.filter(function(x){ return x._status==='pending'; });
   if (pending.length) renderSmsInbox();
 }
 
 /* ─── Auto-tracker toggle ─────────────────────────────────── */
-function toggleSmsTracker() {
+async function toggleSmsTracker() {
   smsTrackerOn = !smsTrackerOn;
   saveSmsTrackerPref(smsTrackerOn);
   updateSmsTrackerUI();
   if (smsTrackerOn) {
-    // Request clipboard read permission
+    // Native SMS access (APK)
+    if (typeof Capacitor !== 'undefined' && Capacitor.Plugins && Capacitor.Plugins.SmsRetriever) {
+      try {
+        const sms = Capacitor.Plugins.SmsRetriever;
+        if (sms.checkPermissions) {
+          const perm = await sms.checkPermissions();
+          const granted = perm && (perm.receive === 'granted' || perm.read === 'granted' || perm.sms === 'granted' || perm.display === 'granted' || perm.granted === true);
+          if (!granted && sms.requestPermissions) {
+            const req = await sms.requestPermissions();
+            const granted2 = req && (req.receive === 'granted' || req.read === 'granted' || req.sms === 'granted' || req.display === 'granted' || req.granted === true);
+            if (!granted2) {
+              smsTrackerOn = false; saveSmsTrackerPref(false); updateSmsTrackerUI();
+              showToast('SMS permission denied');
+              return;
+            }
+          }
+        } else if (sms.requestPermissions) {
+          const req = await sms.requestPermissions();
+          const granted2 = req && (req.receive === 'granted' || req.read === 'granted' || req.sms === 'granted' || req.display === 'granted' || req.granted === true);
+          if (!granted2) {
+            smsTrackerOn = false; saveSmsTrackerPref(false); updateSmsTrackerUI();
+            showToast('SMS permission denied');
+            return;
+          }
+        }
+        await initSmsRetriever();
+        showToast('SMS Tracker ON ? listening for bank SMS ??');
+        return;
+      } catch (e) {
+        console.warn('SMS permission/request failed:', e);
+      }
+    }
+
+    // Browser fallback: clipboard tracking
     if (navigator.permissions && navigator.permissions.query) {
       navigator.permissions.query({name:'clipboard-read'}).then(function(result){
         if (result.state === 'denied') {
@@ -5931,7 +5976,7 @@ function toggleSmsTracker() {
       }).catch(function(e){});
     }
     startSmsTracker();
-    showToast('SMS Tracker ON \u2014 copy any bank SMS to capture it \ud83d\udccb');
+    showToast('SMS Tracker ON ? copy any bank SMS to capture it ??');
   } else {
     stopSmsTracker();
     showToast('SMS Tracker turned off');
@@ -5948,7 +5993,9 @@ function updateSmsTrackerUI() {
     toggle.style.background = 'var(--green)';
     if (thumb) thumb.style.left = '28px';
     if (dot)   dot.style.background = 'var(--green)';
-    if (txt)   txt.textContent = 'Tracker is ON \u2014 copy a bank SMS to capture it';
+    if (txt)   txt.textContent = (typeof Capacitor !== 'undefined' && Capacitor.Plugins && Capacitor.Plugins.SmsRetriever)
+      ? 'Tracker is ON - listening to SMS inbox'
+      : 'Tracker is ON - copy a bank SMS to capture it';
   } else {
     toggle.style.background = 'var(--border)';
     if (thumb) thumb.style.left = '4px';
@@ -6497,52 +6544,87 @@ function ocrParseReceipt(text) {
   var result = { amt: null, date: null, merchant: null, cat: 'other' };
   var lines  = text.split('\n').map(function(l){ return l.trim(); }).filter(Boolean);
 
-  // ── Amount: look for total/grand total/amount/subtotal lines ──
-  var amtPatterns = [
-    // Highest confidence: labelled totals
-    /(?:grand\s*total|total\s*amount|total\s*due|net\s*payable|amount\s*paid|total\s+paid|bill\s*amount|payable|sub\s*total)\s*[:\-]?\s*(?:rs\.?|inr|\u20b9)?\s*([\d,]+(?:\.\d{1,2})?)/i,
-    // Currency symbol + number
-    /(?:rs\.?|inr|\u20b9)\s*([1-9][\d,]*(?:\.\d{1,2})?)/i,
-    // Number followed by "only" or "/- " at end of line (not a date)
-    /^(?!.*\d{1,2}[\-\/]\d{1,2}[\-\/]\d{2,4}).*?([1-9][\d,]{2,}(?:\.\d{1,2})?)\s*(?:only|\/\-)\s*$/im
-  ];
-  for (var i = 0; i < amtPatterns.length; i++) {
-    var allMatches = [];
-    var re = amtPatterns[i];
-    var match;
-    // find all matches, take the largest (likely the total not a line item)
-    var tmp = text.match(new RegExp(re.source, re.flags + (re.flags.indexOf('g') < 0 ? 'g' : '')));
-    if (tmp) {
-      tmp.forEach(function(m) {
-        var inner = m.match(/([\d,]+(?:\.\d{1,2})?)(?:\s*(?:only|\/\-))?$/);
-        if (inner) allMatches.push(parseFloat(inner[1].replace(/,/g,'')));
-      });
+  // ?? Amount: robust total extraction ??
+  function normAmount(raw) {
+    if (!raw) return null;
+    var s2 = String(raw).replace(/[^\d.,]/g, '');
+    if (!s2) return null;
+    var lastDot = s2.lastIndexOf('.');
+    var lastComma = s2.lastIndexOf(',');
+    var lastSep = Math.max(lastDot, lastComma);
+    var decimals = -1;
+    if (lastSep >= 0) {
+      var decPart = s2.slice(lastSep + 1);
+      if (/^\d{1,2}$/.test(decPart)) decimals = decPart.length;
     }
-    if (allMatches.length) {
-      result.amt = Math.max.apply(null, allMatches);
-      break;
-    }
+    var digits = s2.replace(/[.,]/g, '');
+    if (!digits) return null;
+    var n = parseInt(digits, 10);
+    if (!isFinite(n) || n <= 0) return null;
+    if (decimals > 0) n = n / Math.pow(10, decimals);
+    return n;
+  }
+  function extractNums(str) {
+    var m = str.match(/[0-9][0-9.,]{2,}/g) || [];
+    return m.map(normAmount).filter(function(v){ return v && v > 0; });
   }
 
-  // ── Date ──
+  var amtCandidates = [];
+  var totalLineRe = /(grand\s*total|total\s*amount|total\s*due|net\s*payable|amount\s*paid|total\s+paid|bill\s*amount|balance\s*due|amount\s*due|payable|sub\s*total|subtotal|total)\b/i;
+  lines.forEach(function(line){
+    if (totalLineRe.test(line)) {
+      amtCandidates = amtCandidates.concat(extractNums(line));
+    }
+  });
+  var curMatches = text.match(/(?:rs\.?|inr|\u20b9)\s*[0-9][0-9.,]+/gi) || [];
+  curMatches.forEach(function(m){ amtCandidates = amtCandidates.concat(extractNums(m)); });
+  if (!amtCandidates.length) {
+    var allNums = extractNums(text);
+    amtCandidates = allNums.filter(function(v){ return v >= 100; });
+    if (!amtCandidates.length) amtCandidates = allNums;
+  }
+  if (amtCandidates.length) {
+    result.amt = Math.max.apply(null, amtCandidates);
+  }
+
+  // ?? Date ?? (prefer DD/MM/YYYY for India)
   var datePatterns = [
     /(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/,
     /(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+(\d{4})/i,
     /(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+(\d{1,2})[,\s]+(\d{4})/i
   ];
+  function fmtDate(y, m, d) {
+    var mm = String(m).padStart(2,'0');
+    var dd = String(d).padStart(2,'0');
+    return y + '-' + mm + '-' + dd;
+  }
   var today = new Date().toISOString().split('T')[0];
   result.date = today;
   for (var j = 0; j < datePatterns.length; j++) {
     var dm = text.match(datePatterns[j]);
     if (dm) {
-      try {
-        var dt = new Date(dm[0]);
-        if (!isNaN(dt.getTime())) { result.date = dt.toISOString().split('T')[0]; break; }
-      } catch(e) {}
+      if (j === 0) {
+        var a = parseInt(dm[1],10), b = parseInt(dm[2],10), y = parseInt(dm[3],10);
+        if (y < 100) y = 2000 + y;
+        var day = a, mon = b;
+        if (a <= 12 && b > 12) { day = b; mon = a; }
+        else if (a <= 12 && b <= 12) { day = a; mon = b; }
+        if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) { result.date = fmtDate(y, mon, day); break; }
+      } else if (j === 1) {
+        var day2 = parseInt(dm[1],10), monName = dm[2], y2 = parseInt(dm[3],10);
+        var mons = {jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+        var mon2 = mons[monName.toLowerCase().slice(0,3)];
+        if (mon2) { result.date = fmtDate(y2, mon2, day2); break; }
+      } else {
+        var monName2 = dm[1], day3 = parseInt(dm[2],10), y3 = parseInt(dm[3],10);
+        var mons2 = {jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,oct:10,nov:11,dec:12};
+        var mon3 = mons2[monName2.toLowerCase().slice(0,3)];
+        if (mon3) { result.date = fmtDate(y3, mon3, day3); break; }
+      }
     }
   }
 
-  // ── Merchant: first non-empty short line, or lines with store/shop keywords ──
+// ── Merchant: first non-empty short line, or lines with store/shop keywords ──
   var merchantCandidates = [];
   for (var k = 0; k < Math.min(lines.length, 8); k++) {
     var line = lines[k].trim();
@@ -6657,19 +6739,37 @@ async function ocrTakeNativePhoto() {
 
 async function initSmsRetriever() {
   if (typeof Capacitor === 'undefined' || !Capacitor.Plugins.SmsRetriever) return;
+  if (!smsTrackerOn) return;
   try {
-    // Some plugins use startListening, others startSmsRetriever.
-    // We'll try to detect or use the most likely one for this package.
+    loadSmsInbox();
     const sms = Capacitor.Plugins.SmsRetriever;
+
+    function extractSmsPayload(data) {
+      if (!data) return '';
+      return data.message || data.body || data.sms || data.text || data.raw || '';
+    }
+
+    function handleIncomingSms(msg) {
+      if (!msg || msg.trim().length < 10) return;
+      var parsed = parseSmsTransaction(msg);
+      if (!parsed) return;
+      parsed._id = Date.now() + Math.random();
+      parsed._status = 'pending';
+      var dup = smsInboxItems.filter(function(x){
+        return x.rawSms === parsed.rawSms || (x.amt===parsed.amt && x.date===parsed.date && x.type===parsed.type && x.merchant===parsed.merchant);
+      });
+      if (dup.length) return;
+      smsInboxItems.unshift(parsed);
+      saveSmsInbox();
+      renderSmsInboxBadge();
+      renderSmsInbox();
+      showToast('New transaction SMS detected! ??');
+    }
+
     if (sms.addListener) {
       sms.addListener('onSmsReceive', (data) => {
-        if (data && data.message) {
-           // If app has an inbox handler, we could push it there.
-           // For now, we'll just log or show a toast if it looks like a bank SMS.
-           if (/bank|otp|debited|credited/i.test(data.message)) {
-             showToast('New transaction SMS detected! 🏦');
-           }
-        }
+        const msg = extractSmsPayload(data);
+        handleIncomingSms(msg);
       });
     }
     if (sms.startListening) await sms.startListening();
